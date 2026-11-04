@@ -35,8 +35,8 @@ and updates the script automatically.
    | Already in job | Left alone |
    | Not in job / No costs | Ticked, ready to add |
    | Possible match | A similar line exists. Unticked; tick it to add anyway |
-   | Incorrect | On the job but entered wrong (e.g. with VAT). Fix it by hand |
-   | On undelivered PO | Deliver the PO instead |
+   | Incorrect | Looks like it's on the job but entered wrong (e.g. with VAT). Fix it by hand. Unticked; tick it if the match is wrong |
+   | On undelivered PO | Deliver the PO instead. Unticked; tick it if the match is wrong |
    | No reference / Job not found | No usable job number on the row |
 
 4. Untick anything you don't want added (e.g. £0.01 card authorisations).

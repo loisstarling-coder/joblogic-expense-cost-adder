@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Add expense costs to jobs (check + add, Excel upload)
 // @namespace    http://tampermonkey.net/
-// @version      1.3
+// @version      1.4
 // @description  Upload (or paste) an expense export (Payhawk .xlsx/.csv, Pleo also works). For each row it finds the job (Job ref / Salesforce ref / Quote UP-number from Job Ref/Details + notes), reads the job's Costs page and checks whether the receipt NET is already on it (same matching as the Cost Reconciler). Rows NOT in the job are ticked to ADD as a Material line (cost = Net, qty 1, 20% VAT, job uplift; project/quoted jobs added NON-chargeable). Rows already in the job (or entered incorrectly, or on an undelivered PO) are left alone. Check first, untick anything you don't want, then Add ticked to jobs.
 // @match        https://go.joblogic.com/*
 // @require      https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js
@@ -42,7 +42,7 @@
 
     const SCRIPT_ID = 'expense-cost-adder';
     const SCRIPT_LABEL = '➕ Add expense costs to jobs';
-    const SCRIPT_VERSION = ((typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3');
+    const SCRIPT_VERSION = ((typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.4');
     const SCRIPT_COLOR = '#4c9f01';
     const SCRIPT_DESC = 'Upload the Payhawk expense export (.xlsx) or paste it with the header row, then click Check. Each row is checked against its job\'s costs: already in job → left alone; not in job → ticked to add. Untick anything you don\'t want, then Add ticked to jobs.';
 
@@ -350,7 +350,24 @@
     // MATCHING ENGINE (from the reconciler)
     // ===================================================================
     const NON_MATERIAL = /labour|travel|mileage|overtime|call-?out/i;
-    function classifyLine(net, gross, vat, line) {
+    // Distinctive words of the supplier name ("SCREWFIX DIRECT" -> screwfix,
+    // "AMAZON.CO.UK" -> amazon), used to confirm a "× quantity" match is the same purchase.
+    const GENERIC_WORDS = new Set(['limited', 'direct', 'online', 'store', 'stores', 'shop', 'services', 'service', 'group', 'trading', 'supplies', 'supply', 'company', 'international', 'payment', 'www']);
+    function supplierWords(merchant) {
+        return (String(merchant || '').toLowerCase().match(/[a-z]{4,}/g) || []).filter(w => !GENERIC_WORDS.has(w));
+    }
+    function descMentionsSupplier(line, merchant) {
+        const words = supplierWords(merchant), desc = String(line.desc || '').toLowerCase();
+        return words.length > 0 && words.some(w => desc.includes(w));
+    }
+    // "Total entered as the unit cost" (unit ≈ k × value). Only trusted when the line's
+    // description names the supplier AND the figure is within a few pence per unit —
+    // otherwise any big unrelated line that happens to be ~k× the receipt would match.
+    function multipleOf(u, base) {
+        const k = nearInteger(u / base);
+        return (k && Math.abs(u - k * base) <= 0.02 * k + 0.02) ? k : null;
+    }
+    function classifyLine(net, gross, vat, line, merchant) {
         const r = (vat != null ? vat : VAT_FALLBACK);
         const u = line.unit, sub = line.subtotal;
         if (u == null && sub == null) return null;
@@ -362,20 +379,22 @@
                     why: `${cap(t.label)} £${t.val.toFixed(2)} is the VAT-inclusive figure; it should be the net £${net.toFixed(2)}.` };
             }
         }
-        const kNet = nearInteger(u / net);
-        if (kNet) return { verdict: 'INCORRECT', factor: `×${kNet}`, score: 2,
-            why: `Unit cost £${u.toFixed(2)} ≈ ${kNet} × the net £${net.toFixed(2)} (total entered as the unit cost?).` };
-        const kGross = nearInteger(u / (net * (1 + r)));
-        if (kGross) return { verdict: 'INCORRECT', factor: `×${kGross}×(1+VAT)`, score: 3,
-            why: `Unit cost £${u.toFixed(2)} ≈ ${kGross} × the VAT-inclusive £${(net * (1 + r)).toFixed(2)}.` };
-        if (eqMoney(u, net / (1 + r))) return { verdict: 'INCORRECT', factor: '÷(1+VAT)', score: 2,
+        if (u != null && eqMoney(u, net / (1 + r))) return { verdict: 'INCORRECT', factor: '÷(1+VAT)', score: 2,
             why: `Unit cost £${u.toFixed(2)} ≈ net with VAT removed again (£${(net / (1 + r)).toFixed(2)}).` };
+        if (u == null || !descMentionsSupplier(line, merchant)) return null;
+        const kNet = multipleOf(u, net);
+        if (kNet) return { verdict: 'INCORRECT', factor: `×${kNet}`, score: 2,
+            why: `Unit cost £${u.toFixed(2)} on "${(line.desc || '').slice(0, 40)}" ≈ ${kNet} × the net £${net.toFixed(2)} (total entered as the unit cost?).` };
+        const grossBase = gross != null ? gross : net * (1 + r);
+        const kGross = multipleOf(u, grossBase);
+        if (kGross) return { verdict: 'INCORRECT', factor: `×${kGross}×(1+VAT)`, score: 3,
+            why: `Unit cost £${u.toFixed(2)} on "${(line.desc || '').slice(0, 40)}" ≈ ${kGross} × the VAT-inclusive £${grossBase.toFixed(2)}.` };
         return null;
     }
-    function matchAgainstLines(net, gross, sheetVat, lines) {
+    function matchAgainstLines(net, gross, sheetVat, lines, merchant) {
         let best = null;
         for (const line of lines) {
-            const c = classifyLine(net, gross, line.vat != null ? line.vat : sheetVat, line);
+            const c = classifyLine(net, gross, line.vat != null ? line.vat : sheetVat, line, merchant);
             if (!c) continue;
             const cand = { ...c, line };
             const rank = (x) => (x.verdict === 'OK' ? 0 : 10) + (x.score || 0);
@@ -553,22 +572,25 @@
             if (tagged) return { ...base, ...jobBits, status: 'ALREADY IN JOB', detail: `Line "${tagged.desc.slice(0, 50)}" already carries expense #${m.expenseId}.` };
         }
 
-        let best = matchAgainstLines(m.net, m.gross, m.vat, lines) || matchCombination(m.net, m.gross, m.vat, lines);
+        const chargeNote = chargeable ? 'chargeable' : `NON-chargeable (${isProject ? 'project job' : 'quoted job ' + (quoteLabel || '')})`;
+        const tickHint = `Unticked — if the match is wrong, tick to add £${m.net.toFixed(2)} anyway (${chargeNote}).`;
+        let best = matchAgainstLines(m.net, m.gross, m.vat, lines, m.supplier) || matchCombination(m.net, m.gross, m.vat, lines);
         if (best && best.verdict === 'OK') {
             return { ...base, ...jobBits, status: 'ALREADY IN JOB', detail: best.why + (best.line.pending ? ' (added earlier in this sheet)' : '') };
         }
         if (best) {
-            return { ...base, ...jobBits, status: 'INCORRECT', detail: `Already on the job but entered wrong: ${best.why} Not added — fix the existing line.` };
+            return { ...base, ...jobBits, status: 'INCORRECT', action: 'possible',
+                detail: `Looks like it's on the job but entered wrong: ${best.why} Fix the existing line. ${tickHint}` };
         }
         if (poLines.length) {
-            const po = matchAgainstLines(m.net, m.gross, m.vat, poLines) || matchCombination(m.net, m.gross, m.vat, poLines);
-            if (po) return { ...base, ...jobBits, status: 'ON UNDELIVERED PO', detail: `On ${po.line.source}: ${po.why}. Deliver the PO instead of adding a line.` };
+            const po = matchAgainstLines(m.net, m.gross, m.vat, poLines, m.supplier) || matchCombination(m.net, m.gross, m.vat, poLines);
+            if (po) return { ...base, ...jobBits, status: 'ON UNDELIVERED PO', action: 'possible',
+                detail: `On ${po.line.source}: ${po.why}. Deliver the PO instead of adding a line. ${tickHint}` };
         }
 
         const top = candidateLines(m.net, m.gross, lines.concat(poLines), m.supplier).slice(0, 2);
         const plausible = top.find(c => c.dist <= 0.30 || c.descMatch);
         const fmt = l => `"${(l.desc || l.category || 'line').slice(0, 40)}" £${((l.unit && l.unit > 0) ? l.unit : (l.subtotal || 0)).toFixed(2)}`;
-        const chargeNote = chargeable ? 'chargeable' : `NON-chargeable (${isProject ? 'project job' : 'quoted job ' + (quoteLabel || '')})`;
         if (plausible) {
             return { ...base, ...jobBits, status: 'POSSIBLE MATCH', action: 'possible',
                 detail: `No exact match for £${m.net.toFixed(2)} but a similar line exists: ${fmt(plausible.line)}. Unticked — tick to add anyway (${chargeNote}).` };
