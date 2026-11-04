@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Add expense costs to jobs (check + add, Excel upload)
 // @namespace    http://tampermonkey.net/
-// @version      1.4
+// @version      1.5
 // @description  Upload (or paste) an expense export (Payhawk .xlsx/.csv, Pleo also works). For each row it finds the job (Job ref / Salesforce ref / Quote UP-number from Job Ref/Details + notes), reads the job's Costs page and checks whether the receipt NET is already on it (same matching as the Cost Reconciler). Rows NOT in the job are ticked to ADD as a Material line (cost = Net, qty 1, 20% VAT, job uplift; project/quoted jobs added NON-chargeable). Rows already in the job (or entered incorrectly, or on an undelivered PO) are left alone. Check first, untick anything you don't want, then Add ticked to jobs.
 // @match        https://go.joblogic.com/*
 // @require      https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js
@@ -42,7 +42,7 @@
 
     const SCRIPT_ID = 'expense-cost-adder';
     const SCRIPT_LABEL = '➕ Add expense costs to jobs';
-    const SCRIPT_VERSION = ((typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.4');
+    const SCRIPT_VERSION = ((typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.5');
     const SCRIPT_COLOR = '#4c9f01';
     const SCRIPT_DESC = 'Upload the Payhawk expense export (.xlsx) or paste it with the header row, then click Check. Each row is checked against its job\'s costs: already in job → left alone; not in job → ticked to add. Untick anything you don\'t want, then Add ticked to jobs.';
 
@@ -579,8 +579,15 @@
             return { ...base, ...jobBits, status: 'ALREADY IN JOB', detail: best.why + (best.line.pending ? ' (added earlier in this sheet)' : '') };
         }
         if (best) {
-            return { ...base, ...jobBits, status: 'INCORRECT', action: 'possible',
-                detail: `Looks like it's on the job but entered wrong: ${best.why} Fix the existing line. ${tickHint}` };
+            // A single Material/Expense line on the job itself can be fixed by the script;
+            // invoiced lines, combined lines and other line types must be fixed by hand.
+            const l = best.line;
+            const editable = !best.combo && l && l.source === 'job' && l.id != null && /material|expense/i.test(l.lineType || l.category || '');
+            const fixable = editable && !l.invoiced ? { lineId: l.id, from: (l.subtotal != null ? l.subtotal : l.unit) } : null;
+            const fixWhy = fixable ? `Tick "Fix line" to change it so the line total = £${m.net.toFixed(2)}.`
+                : (editable && l.invoiced ? 'That line has been INVOICED — not fixable here; raise a credit/adjustment.' : 'Fix it by hand in JobLogic.');
+            return { ...base, ...jobBits, status: 'INCORRECT', action: 'possible', fixable,
+                detail: `Looks like it's on the job but entered wrong: ${best.why} ${fixWhy} Only tick "Add new line" if the match is wrong (${chargeNote}).` };
         }
         if (poLines.length) {
             const po = matchAgainstLines(m.net, m.gross, m.vat, poLines, m.supplier) || matchCombination(m.net, m.gross, m.vat, poLines);
@@ -670,6 +677,92 @@
     }
 
     // ===================================================================
+    // FIX AN EXISTING LINE (from the writer, verified for Material AND Expense)
+    //   Material -> GetEditMaterialCostMetadata + POST /api/JobLine/SaveMaterialCost
+    //   Expense  -> GetEditExpenseCostMetadata  + POST /api/JobLine/SaveExpenseCost
+    // Built from the line's OWN edit metadata so description/date/tax/chargeable/engineer
+    // are kept. Qty is set to 1 and unit = Net, so the line TOTAL = receipt net. Sell
+    // follows the line's own uplift. Invoiced lines are never changed.
+    // ===================================================================
+    async function fetchEditMeta(jobId, lineId) {
+        for (const type of ['Material', 'Expense']) {
+            try {
+                const r = await fetch(`/api/JobCost/GetEdit${type}CostMetadata?jobId=${jobId}&id=${lineId}`, { credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+                if (!r.ok) continue;
+                const j = await r.json();
+                if (j && j.success !== false && j.AdditionalData && String(j.AdditionalData.Id) === String(lineId)) return { meta: j.AdditionalData, type };
+            } catch (e) { /* try next type */ }
+        }
+        return null;
+    }
+    function buildEditBody(meta, type, net) {
+        const chargeable = !!meta.IsChargeable;
+        const uplift = Number(meta.Uplift) || 0;
+        const unit = Number(net);
+        const sell = meta.HasFixedSell ? (Number(meta.SellPerUnit) || 0) : (chargeable ? unit * (1 + uplift / 100) : 0);
+        const f = (n) => (Number(n) || 0).toFixed(2);
+        const body = {
+            Id: meta.Id, PartNumber: meta.PartNumber ?? null, Quantity: 1, ReturnQuantity: meta.ReturnQuantity ?? 0,
+            IsReturnItemToStock: !!meta.IsReturnItemToStock,
+            CostPerUnit: f(unit), CostPerHour: '0.00', Uplift: f(uplift), SellPerUnit: f(sell), SellPerHour: '0.00',
+            CategoryId: meta.CategoryId ?? null, CategoryDescription: meta.CategoryDescription || '',
+            ForEquipmentUse: !!meta.ForEquipmentUse, Make: meta.Make ?? null, Model: meta.Model ?? null,
+            HasFixedSell: !!meta.HasFixedSell, SetupSell: meta.SetupSell ?? 0,
+            TaxCodeId: meta.TaxCodeId, TaxCodeValue: meta.TaxCodeValue, TaxCodeDescription: meta.TaxCodeDescription,
+            IsChargeable: chargeable, PriceCalculationType: meta.PriceCalculationType ?? (type === 'Expense' ? 0 : 1),
+            Description: meta.Description, CreatePayBandAllowed: !!meta.CreatePayBandAllowed,
+            DateIncurred: meta.DateIncurred, HasQuote: !!meta.HasQuote, ItemId: meta.ItemId || 0, JobLineOption: meta.LineType,
+            QuotedValueTaxCodeId: meta.QuotedValueTaxCodeId, QuotedValueTaxCodeDescription: meta.QuotedValueTaxCodeDescription,
+            forEquipmentUse: !!meta.ForEquipmentUse, IsIssueFromStock: !!meta.IsIssueFromStock,
+            CurrencySymbol: meta.CurrencySymbol || '£', AssignType: meta.AssignType || 0,
+            RackShelfId: meta.RackShelfId ?? null, LocationId: meta.LocationId ?? null,
+            DepotId: meta.DepotId ?? null, StoreId: meta.StoreId ?? null, Discount: '0.00', TagIds: meta.TagIds || [],
+            Status: 'Required', LimitedSORAccess: !!meta.LimitedSORAccess, PartSerial: meta.PartSerial ?? null,
+            SellingRateId: meta.SellingRateId ?? null, JobId: meta.JobId
+        };
+        if (type === 'Material') {
+            body.CreateLibraryAllowed = !!meta.CreateLibraryAllowed;
+            body.LibraryId = meta.LibraryId ?? null;
+            body.LibraryName = meta.LibraryName ?? null;
+        } else {
+            body.ExpenseId = meta.ExpenseId ?? null;
+            body.ExpenseDescription = meta.ExpenseDescription ?? '';
+            body.EngineerId = meta.EngineerId ?? null;
+            body.EngineerName = meta.EngineerName || '';
+            body.EngineerTeamId = meta.EngineerTeamId ?? null;
+            body.EngineerTeamName = meta.EngineerTeamName || '';
+            body.TradeId = meta.TradeId ?? null;
+            body.TradeDescription = meta.TradeDescription ?? null;
+            body.PayBandId = meta.PayBandId ?? null;
+            body.PayBandDescription = meta.PayBandDescription ?? null;
+        }
+        return body;
+    }
+    const lineTotal = (meta) => Number(meta.CostPerUnit) * (Number(meta.Quantity) || 1);
+    async function fixLine(it) {
+        const lineId = it.fixable.lineId;
+        const res = await fetchEditMeta(it.jobId, lineId);           // live re-read just before writing
+        if (!res) throw new Error(`SKIPPED — line ${lineId} no longer found on the job`);
+        if (res.meta.HasBeenInvoiced) throw new Error('SKIPPED — line has now been INVOICED; raise a credit instead');
+        const before = lineTotal(res.meta);
+        if (Math.abs(before - it.net) <= 0.02) throw new Error('SKIPPED — line is already correct');
+        const endpoint = res.type === 'Expense' ? '/api/JobLine/SaveExpenseCost' : '/api/JobLine/SaveMaterialCost';
+        const r = await fetch(endpoint, {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', '__RequestVerificationToken': csrf() },
+            body: JSON.stringify(buildEditBody(res.meta, res.type, it.net))
+        });
+        const txt = await r.text(); let j = null; try { j = JSON.parse(txt); } catch (e) {}
+        if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + txt.slice(0, 120));
+        if (j && j.success === false) throw new Error((j.errors && j.errors.join('; ')) || j.Message || 'Save returned success=false');
+        const re = await fetchEditMeta(it.jobId, lineId);
+        if (!re) throw new Error('saved, but could not re-read the line to confirm — check the job');
+        const after = lineTotal(re.meta);
+        if (Math.abs(after - it.net) > 0.02) throw new Error(`saved, but the line total is now £${after.toFixed(2)} — check the job`);
+        return { before, after, type: res.type };
+    }
+
+    // ===================================================================
     // MAIN: CHECK
     // ===================================================================
     async function check() {
@@ -711,34 +804,42 @@
     // ===================================================================
     async function addTicked() {
         if (running) return;
-        const items = results.filter(r => r.selected && !r.written && r.jobId && r.net != null);
+        const items = results.filter(r => (r.selected || r.fixSel) && !r.written && r.jobId && r.net != null);
         if (!items.length) return;
-        const nonCharge = items.filter(i => !i.chargeable).length;
-        if (!confirm(`Add ${items.length} material line(s) to live jobs now?\n\n${items.length - nonCharge} chargeable, ${nonCharge} non-chargeable (project/quoted jobs).\nEach is re-checked against the job just before adding.\n\nThis cannot be undone from here.`)) return;
+        const adds = items.filter(i => !i.fixSel), fixes = items.filter(i => i.fixSel);
+        const nonCharge = adds.filter(i => !i.chargeable).length;
+        if (!confirm(`Write to live jobs now?\n\nADD ${adds.length} new material line(s): ${adds.length - nonCharge} chargeable, ${nonCharge} non-chargeable (project/quoted jobs).\nFIX ${fixes.length} existing line(s) so the line total = the receipt net (invoiced lines are skipped).\n\nEach job is re-checked just before writing. This cannot be undone from here.`)) return;
         running = true;
         checkBtn.style.display = 'none'; addBtn.style.display = 'none'; stopBtn.style.display = 'inline-block';
-        log(''); log('ADDING…', '#f55');
-        let ok = 0, skipped = 0, fail = 0;
+        log(''); log('WRITING…', '#f55');
+        let added = 0, fixed = 0, skipped = 0, fail = 0;
         for (let i = 0; i < items.length; i++) {
             if (!running) { log('Stopped by user.', '#f55'); break; }
             const it = items[i];
-            setProgress(`Adding ${i + 1}/${items.length}: ${it.jobNumber}`);
-            releasePending(it);
+            setProgress(`${it.fixSel ? 'Fixing' : 'Adding'} ${i + 1}/${items.length}: ${it.jobNumber}`);
             try {
-                const confirmed = await addMaterialLine(it);
-                it.written = true; ok++;
-                it.writeNote = confirmed ? 'Added ✓' : 'Added (could not re-read to confirm — check the job)';
-                log(`  ✓ ${it.jobNumber}: £${it.net.toFixed(2)} ${it.chargeable ? 'chargeable' : 'NON-chargeable'} "${it.description.slice(0, 40)}"${confirmed ? '' : ' (unconfirmed)'}`, '#0fa');
+                if (it.fixSel) {
+                    const f = await fixLine(it);
+                    it.written = 'FIXED'; fixed++;
+                    it.writeNote = `Fixed ✓ ${f.type} line total £${f.before.toFixed(2)} → £${f.after.toFixed(2)}`;
+                    log(`  ✓ ${it.jobNumber}: FIXED line £${f.before.toFixed(2)} → £${f.after.toFixed(2)}`, '#0fa');
+                } else {
+                    releasePending(it);
+                    const confirmed = await addMaterialLine(it);
+                    it.written = 'ADDED'; added++;
+                    it.writeNote = confirmed ? 'Added ✓' : 'Added (could not re-read to confirm — check the job)';
+                    log(`  ✓ ${it.jobNumber}: ADDED £${it.net.toFixed(2)} ${it.chargeable ? 'chargeable' : 'NON-chargeable'} "${it.description.slice(0, 40)}"${confirmed ? '' : ' (unconfirmed)'}`, '#0fa');
+                }
             } catch (e) {
                 it.writeNote = e.message;
-                if (/^SKIPPED/.test(e.message)) { skipped++; it.selected = false; log(`  – ${it.jobNumber}: ${e.message}`, '#fb0'); }
+                if (/^SKIPPED/.test(e.message)) { skipped++; it.selected = false; it.fixSel = false; log(`  – ${it.jobNumber}: ${e.message}`, '#fb0'); }
                 else { fail++; log(`  ✗ ${it.jobNumber}: ${e.message}`, '#f55'); }
             }
             renderResult(it);
             await sleep(DELAY_BETWEEN_WRITES);
         }
-        log(''); log(`DONE — ${ok} added, ${skipped} skipped (already there), ${fail} failed.`, '#0af');
-        setProgress(`Done: ${ok} added, ${skipped} skipped, ${fail} failed.`);
+        log(''); log(`DONE — ${added} added, ${fixed} fixed, ${skipped} skipped, ${fail} failed.`, '#0af');
+        setProgress(`Done: ${added} added, ${fixed} fixed, ${skipped} skipped, ${fail} failed.`);
         running = false;
         stopBtn.style.display = 'none'; checkBtn.style.display = 'inline-block';
         refreshAddButton();
@@ -781,29 +882,41 @@
         const color = res.written ? '#0f8' : (STATUS_COLOR[res.status] || '#888');
         card.style.borderLeftColor = color;
         const tickable = (res.action === 'add' || res.action === 'possible') && !res.written;
+        const twoWay = tickable && !!res.fixable;   // INCORRECT row whose line can be fixed
         const chg = res.jobId ? (res.chargeable ? '<span style="color:#0fa">chargeable</span>' : '<span style="color:#fb0">NON-chargeable</span>') : '';
         card.innerHTML =
             `<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;">
                <label style="cursor:${tickable ? 'pointer' : 'default'};">
-                 ${tickable ? `<input type="checkbox" ${res.selected ? 'checked' : ''} style="vertical-align:middle;margin-right:4px;">` : ''}
-                 <strong style="color:${color}">${res.written ? 'ADDED ✓' : esc(res.status)}</strong>
+                 ${tickable && !twoWay ? `<input type="checkbox" data-k="add" ${res.selected ? 'checked' : ''} style="vertical-align:middle;margin-right:4px;">` : ''}
+                 <strong style="color:${color}">${res.written ? res.written + ' ✓' : esc(res.status)}</strong>
                  <span style="color:#888"> ${esc(res.merchant || '')} · £${res.net != null ? res.net.toFixed(2) : '?'} net${res.date ? ' · ' + esc(res.date) : ''}</span>
                </label>
                <span>${res.jobUrl ? `<a href="${esc(res.jobUrl)}" target="_blank" style="color:#6cf">${esc(res.jobNumber)}</a>` : `<span style="color:#67a">${res.receipt ? '#' + esc(res.receipt) : ''}</span>`}</span>
              </div>
              <div style="color:#bbb;font-size:11px;margin-top:3px;white-space:pre-wrap;">${esc(res.detail || '')}${chg && tickable ? ' · ' + chg : ''}</div>` +
+            (twoWay ? `<div style="font-size:11px;margin-top:4px;display:flex;gap:14px;">
+                 <label style="cursor:pointer;color:#fb0;"><input type="checkbox" data-k="fix" ${res.fixSel ? 'checked' : ''} style="vertical-align:middle;margin-right:3px;">Fix line (£${res.fixable.from != null ? res.fixable.from.toFixed(2) : '?'} → £${res.net.toFixed(2)})</label>
+                 <label style="cursor:pointer;color:#f90;"><input type="checkbox" data-k="add" ${res.selected ? 'checked' : ''} style="vertical-align:middle;margin-right:3px;">Add new line instead</label>
+               </div>` : '') +
             (res.warn ? `<div style="color:#fb0;font-size:11px;margin-top:3px;">⚠ ${esc(res.warn)}</div>` : '') +
             (res.writeNote ? `<div style="color:${res.written ? '#0fa' : '#f99'};font-size:11px;margin-top:3px;">➜ ${esc(res.writeNote)}</div>` : '');
-        const cb = card.querySelector('input[type=checkbox]');
-        if (cb) cb.addEventListener('change', () => {
-            res.selected = cb.checked;
-            if (res.selected) reservePending(res); else releasePending(res);
+        card.querySelectorAll('input[type=checkbox]').forEach(cb => cb.addEventListener('change', () => {
+            if (cb.dataset.k === 'fix') {
+                res.fixSel = cb.checked;
+                if (res.fixSel && res.selected) { res.selected = false; releasePending(res); }
+            } else {
+                res.selected = cb.checked;
+                if (res.selected) { res.fixSel = false; reservePending(res); } else releasePending(res);
+            }
+            renderResult(res);      // keep the two ticks mutually exclusive on screen
             refreshAddButton();
-        });
+        }));
     }
     function refreshAddButton() {
-        const n = results.filter(r => r.selected && !r.written).length;
-        addBtn.textContent = `Add ${n} ticked to jobs`;
+        const a = results.filter(r => r.selected && !r.written).length;
+        const f = results.filter(r => r.fixSel && !r.written).length;
+        const n = a + f;
+        addBtn.textContent = f ? `Add ${a} / fix ${f} ticked` : `Add ${a} ticked to jobs`;
         addBtn.style.display = (n && !running) ? 'inline-block' : 'none';
     }
     function log(msg, color) {
