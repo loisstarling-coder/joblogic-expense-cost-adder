@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Joblogic - Add expense costs to jobs (check + add, Excel upload)
 // @namespace    http://tampermonkey.net/
-// @version      1.5
+// @version      1.6
 // @description  Upload (or paste) an expense export (Payhawk .xlsx/.csv, Pleo also works). For each row it finds the job (Job ref / Salesforce ref / Quote UP-number from Job Ref/Details + notes), reads the job's Costs page and checks whether the receipt NET is already on it (same matching as the Cost Reconciler). Rows NOT in the job are ticked to ADD as a Material line (cost = Net, qty 1, 20% VAT, job uplift; project/quoted jobs added NON-chargeable). Rows already in the job (or entered incorrectly, or on an undelivered PO) are left alone. Check first, untick anything you don't want, then Add ticked to jobs.
 // @match        https://go.joblogic.com/*
 // @require      https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js
@@ -42,7 +42,7 @@
 
     const SCRIPT_ID = 'expense-cost-adder';
     const SCRIPT_LABEL = '➕ Add expense costs to jobs';
-    const SCRIPT_VERSION = ((typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.5');
+    const SCRIPT_VERSION = ((typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.6');
     const SCRIPT_COLOR = '#4c9f01';
     const SCRIPT_DESC = 'Upload the Payhawk expense export (.xlsx) or paste it with the header row, then click Check. Each row is checked against its job\'s costs: already in job → left alone; not in job → ticked to add. Untick anything you don\'t want, then Add ticked to jobs.';
 
@@ -418,9 +418,10 @@
             if (eqMoney(sum, gross) || eqMoney(sum, net * (1 + r))) return mk(idxs, 'INCORRECT', '×(1+VAT)');
             return null;
         };
+        // Brute force is O(n²)/O(n³): capped so a job with hundreds of lines can't freeze the page.
         const n = mats.length;
-        for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const res = test(mats[i].unit + mats[j].unit, [i, j]); if (res) return res; }
-        for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) for (let k = j + 1; k < n; k++) { const res = test(mats[i].unit + mats[j].unit + mats[k].unit, [i, j, k]); if (res) return res; }
+        if (n <= 400) for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const res = test(mats[i].unit + mats[j].unit, [i, j]); if (res) return res; }
+        if (n <= 60) for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) for (let k = j + 1; k < n; k++) { const res = test(mats[i].unit + mats[j].unit + mats[k].unit, [i, j, k]); if (res) return res; }
         return null;
     }
     function candidateLines(net, gross, lines, merchant) {
@@ -475,8 +476,11 @@
     }
     async function readFile(file) {
         if (typeof XLSX === 'undefined') throw new Error('Excel reader (SheetJS) did not load — paste the rows instead.');
-        const buf = await file.arrayBuffer();
-        const wb = XLSX.read(buf, { type: 'array' });
+        // Hand SheetJS a Uint8Array made here, not the raw ArrayBuffer: inside Tampermonkey the
+        // ArrayBuffer can come from another JS realm, fail SheetJS's instanceof check and be
+        // misread, which hung the page. Only the first sheet is parsed; styles/links are skipped.
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const wb = XLSX.read(bytes, { type: 'array', sheets: 0, cellStyles: false, cellHTML: false, cellFormula: false });
         const ws = wb.Sheets[wb.SheetNames[0]];
         // raw:true keeps numbers as numbers (dates arrive as Excel serials, converted in normalizeDate)
         return recordsToRows(XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: '' }));
@@ -1039,6 +1043,8 @@
         fileInput.addEventListener('change', async () => {
             const f = fileInput.files[0]; if (!f) return;
             try {
+                fileLabel.textContent = `Reading ${f.name}…`; fileLabel.style.color = '#9ab';
+                await sleep(30);   // let the label paint before the (synchronous) Excel parse
                 loadedSheet = await readFile(f);
                 fileLabel.textContent = `${f.name} — ${loadedSheet.rows.length} rows`;
                 fileLabel.style.color = '#0fa';
